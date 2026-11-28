@@ -1,0 +1,176 @@
+name: Reusable .NET release
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        default: windows-latest
+      dotnet-version:
+        type: string
+        default: "10.0.x"
+      solution:
+        type: string
+        required: true
+      test-project:
+        type: string
+        required: true
+      project:
+        type: string
+        required: true
+      runtime:
+        type: string
+        required: true
+      package-name:
+        type: string
+        required: true
+      archive-format:
+        type: string
+        default: zip
+      single-file:
+        type: boolean
+        default: true
+      required-files:
+        type: string
+        default: ""
+      reject-debug-files:
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+  security-events: write
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    env:
+      ARCHIVE_FORMAT: ${{ inputs.archive-format }}
+      PACKAGE_NAME: ${{ inputs.package-name }}
+      RUNTIME: ${{ inputs.runtime }}
+    steps:
+      - name: Validate package settings
+        shell: bash
+        run: |
+          case "$ARCHIVE_FORMAT" in
+            zip|tar.gz) ;;
+            *) echo "Unsupported archive format: $ARCHIVE_FORMAT" >&2; exit 1 ;;
+          esac
+          for value in "$PACKAGE_NAME" "$RUNTIME"; do
+            if [[ ! "$value" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+              echo "Package name and runtime must be nonempty filename-safe values." >&2
+              exit 1
+            fi
+          done
+
+  build-test-sbom:
+    needs: validate
+    uses: ./.github/workflows/build-test-sbom.yml
+    with:
+      runner: ${{ inputs.runner }}
+      dotnet-version: ${{ inputs.dotnet-version }}
+      solution: ${{ inputs.solution }}
+      test-project: ${{ inputs.test-project }}
+    permissions:
+      contents: read
+      security-events: write
+
+  release:
+    needs: build-test-sbom
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.semantic_release.outputs.new_release_git_tag }}
+      version: ${{ steps.semantic_release.outputs.new_release_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create release from Conventional Commits
+        id: semantic_release
+        uses: cycjimmy/semantic-release-action@v4
+        with:
+          extra_plugins: conventional-changelog-conventionalcommits@8
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Show release outputs
+        env:
+          PUBLISHED: ${{ steps.semantic_release.outputs.new_release_published }}
+          TAG: ${{ steps.semantic_release.outputs.new_release_git_tag }}
+          VERSION: ${{ steps.semantic_release.outputs.new_release_version }}
+        run: |
+          echo "Published: $PUBLISHED"
+          echo "Tag: $TAG"
+          echo "Version: $VERSION"
+
+  publish:
+    needs: release
+    if: needs.release.outputs.tag != ''
+    runs-on: ${{ inputs.runner }}
+    env:
+      PROJECT: ${{ inputs.project }}
+      RUNTIME: ${{ inputs.runtime }}
+      PACKAGE_NAME: ${{ inputs.package-name }}
+      ARCHIVE_FORMAT: ${{ inputs.archive-format }}
+      REQUIRED_FILES: ${{ inputs.required-files }}
+      REJECT_DEBUG_FILES: ${{ inputs.reject-debug-files }}
+      SINGLE_FILE: ${{ inputs.single-file }}
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ inputs.dotnet-version }}
+
+      - name: Publish self-contained build
+        shell: pwsh
+        run: |
+          dotnet publish $env:PROJECT --configuration Release --runtime $env:RUNTIME --self-contained true `
+            "-p:PublishSingleFile=$env:SINGLE_FILE" -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true -p:DebugType=None -p:DebugSymbols=false `
+            "-p:Version=$env:VERSION" --output publish
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Download SBOM
+        uses: actions/download-artifact@v4
+        with:
+          name: sbom
+          path: publish
+
+      - name: Package release
+        id: package
+        shell: pwsh
+        run: |
+          foreach ($file in ($env:REQUIRED_FILES -split '\r?\n')) {
+            if ($file -and -not (Test-Path -LiteralPath (Join-Path 'publish' $file) -PathType Leaf)) {
+              throw "Required release file is missing: $file"
+            }
+          }
+          if ($env:REJECT_DEBUG_FILES -eq 'true' -and (Get-ChildItem publish -Recurse -File -Include *.dll,*.pdb)) {
+            throw 'Release publish contains unexpected DLL/PDB files.'
+          }
+          $baseName = "$env:PACKAGE_NAME-$env:VERSION-$env:RUNTIME"
+          if ($env:ARCHIVE_FORMAT -eq 'zip') {
+            $archive = "$baseName.zip"
+            Compress-Archive -Path publish/* -DestinationPath $archive
+          } elseif ($env:ARCHIVE_FORMAT -eq 'tar.gz') {
+            $archive = "$baseName.tar.gz"
+            tar -czf $archive -C publish .
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            throw "Unsupported archive format: $env:ARCHIVE_FORMAT"
+          }
+          "archive=$archive" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Attach package to GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.release.outputs.tag }}
+          files: ${{ steps.package.outputs.archive }}
+          fail_on_unmatched_files: true

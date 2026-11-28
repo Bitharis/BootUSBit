@@ -5,6 +5,19 @@ name: Build, test & SBOM scan
 # both pipelines share one implementation instead of duplicating these steps.
 on:
   workflow_call:
+    inputs:
+      runner:
+        type: string
+        default: windows-latest
+      dotnet-version:
+        type: string
+        default: "10.0.x"
+      solution:
+        type: string
+        default: BootUSBit.sln
+      test-project:
+        type: string
+        default: tests/BootUSBit.Tests/BootUSBit.Tests.csproj
 
 permissions:
   contents: read
@@ -12,7 +25,10 @@ permissions:
 
 jobs:
   build-test-sbom:
-    runs-on: windows-latest
+    runs-on: ${{ inputs.runner }}
+    env:
+      SOLUTION: ${{ inputs.solution }}
+      TEST_PROJECT: ${{ inputs.test-project }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -20,16 +36,19 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "10.0.x"
+          dotnet-version: ${{ inputs.dotnet-version }}
 
       - name: Restore
-        run: dotnet restore BootUSBit.sln
+        shell: pwsh
+        run: dotnet restore $env:SOLUTION
 
       - name: Build
-        run: dotnet build BootUSBit.sln --configuration Release --no-restore
+        shell: pwsh
+        run: dotnet build $env:SOLUTION --configuration Release --no-restore
 
       - name: Test
-        run: dotnet test tests/BootUSBit.Tests/BootUSBit.Tests.csproj --configuration Release --no-build --logger "trx;LogFileName=test-results.trx" --results-directory TestResults
+        shell: pwsh
+        run: dotnet test $env:TEST_PROJECT --configuration Release --no-build --logger "trx;LogFileName=test-results.trx" --results-directory TestResults
 
       - name: Upload test results
         if: always()
@@ -39,17 +58,19 @@ jobs:
           path: TestResults/**/*.trx
 
       - name: Check for known-vulnerable NuGet packages
-        run: dotnet list BootUSBit.sln package --vulnerable --include-transitive
+        shell: pwsh
+        run: dotnet list $env:SOLUTION package --vulnerable --include-transitive
 
       - name: Install CycloneDX SBOM generator
         run: dotnet tool install --global CycloneDX
 
       - name: Add .NET global tools to PATH
         shell: pwsh
-        run: "\"$env:USERPROFILE\\.dotnet\\tools\" | Out-File -FilePath $env:GITHUB_PATH -Append"
+        run: Join-Path $HOME ".dotnet/tools" | Out-File -FilePath $env:GITHUB_PATH -Append
 
       - name: Generate SBOM
-        run: dotnet-CycloneDX BootUSBit.sln --output sbom --output-format json --filename bom.json --exclude-test-projects --recursive --spec-version  1.5
+        shell: pwsh
+        run: dotnet-CycloneDX $env:SOLUTION --output sbom --output-format json --filename bom.json --exclude-test-projects --recursive --spec-version 1.5
 
       - name: Upload SBOM artifact
         uses: actions/upload-artifact@v4

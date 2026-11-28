@@ -43,6 +43,8 @@ GitHub Actions workflows live in [.github/workflows](.github/workflows):
 - **`release.yml`** — runs only when manually dispatched from `main` or `beta`, uses Conventional Commits
   to determine the next version, then publishes a self-contained `win-x64` build with its SBOM attached to
   the generated GitHub Release. Runs dispatched from `beta` create prereleases.
+- **`dotnet-release.yml`** — reusable .NET release workflow used by `release.yml`; it can also be called
+  by other repositories.
 - **`conventional-commits.yml`** — lints every commit message and the PR title against Conventional
   Commits on every pull request and enforces feature PRs into `beta` with only `beta` allowed to target
   `main`; see [Commit message format](#commit-message-format) below.
@@ -50,6 +52,55 @@ GitHub Actions workflows live in [.github/workflows](.github/workflows):
 Dispatch the Release workflow manually from `main` to cut a stable release or from `beta` to cut a beta
 prerelease. Every Conventional Commit type creates at least a patch release; `feat` commits create a minor
 release, and `BREAKING CHANGE` commits create a major release.
+
+### Reusing the .NET release workflow
+
+After these workflow changes are available on this repository's `main` branch, add a caller such as the
+following to `.github/workflows/release.yml` in another repository:
+
+```yaml
+name: Release
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  security-events: write
+
+jobs:
+  release:
+    uses: Bitharis/BootUSBit/.github/workflows/dotnet-release.yml@main
+    with:
+      runner: ubuntu-latest
+      dotnet-version: "10.0.x"
+      solution: MyApp.sln
+      test-project: tests/MyApp.Tests/MyApp.Tests.csproj
+      project: src/MyApp/MyApp.csproj
+      runtime: linux-x64
+      package-name: MyApp
+      archive-format: tar.gz
+      required-files: MyApp
+```
+
+Replace the example paths and names with those in the calling repository. The test project must be part
+of the solution. For a Windows build, use a Windows runner, a matching runtime such as `win-x64`, and
+`archive-format: zip`. Linux packages should use `tar.gz` to preserve executable permissions. The
+workflow publishes one runtime per release; it does not build a multi-platform release in a single run.
+It publishes self-contained, single-file builds by default; set `single-file: false` if the project needs
+multiple output files. `required-files` optionally lists paths relative to the publish directory, one per
+line; `reject-debug-files: true` rejects DLL and PDB files.
+
+The workflow checks out and releases the calling repository, using its own commit history and
+semantic-release configuration. To match BootUSBit's `main`/`beta` branches and release rules, add a
+configuration based on [`.releaserc.json`](.releaserc.json) to that repository. Configure any different
+branch or versioning rules there. The caller must allow the referenced workflow in its Actions settings
+and grant the permissions shown above; SARIF upload also requires code scanning to be available and
+enabled in the calling repository. No additional token is required for these steps.
+
+The example tracks `main`; once the shared workflow is published, pin it to a full commit SHA (or a
+managed release tag) to avoid unexpected changes. The release is created before the package is built and
+attached, as in BootUSBit's original workflow; if publishing fails, the release may need manual repair.
 
 ## Commit message format
 
