@@ -9,91 +9,19 @@ permissions:
   security-events: write
 
 jobs:
-  build-test-sbom:
-    uses: ./.github/workflows/build-test-sbom.yml
-    permissions:
-      contents: read
-      security-events: write
-
   release:
-    needs: build-test-sbom
-    runs-on: ubuntu-latest
-    outputs:
-      published: ${{ steps.semantic_release.outputs.new_release_published }}
-      tag: ${{ steps.semantic_release.outputs.new_release_git_tag }}
-      version: ${{ steps.semantic_release.outputs.new_release_version }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Create release from Conventional Commits
-        id: semantic_release
-        uses: cycjimmy/semantic-release-action@v4
-        with:
-          extra_plugins: conventional-changelog-conventionalcommits@8
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Show release outputs
-        run: |
-          echo "Published: ${{ steps.semantic_release.outputs.new_release_published }}"
-          echo "Tag: ${{ steps.semantic_release.outputs.new_release_git_tag }}"
-          echo "Version: ${{ steps.semantic_release.outputs.new_release_version }}"
-
-  publish:
-    needs: release
-    if: needs.release.outputs.tag != ''
-    runs-on: windows-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "10.0.x"
-
-      - name: Publish self-contained win-x64 build
-        run: >
-          dotnet publish src/BootUSBit.Wpf/BootUSBit.Wpf.csproj
-          --configuration Release
-          --runtime win-x64
-          --self-contained true
-          -p:PublishSingleFile=true
-          -p:IncludeNativeLibrariesForSelfExtract=true
-          -p:EnableCompressionInSingleFile=true
-          -p:DebugType=None
-          -p:DebugSymbols=false
-          -p:Version=${{ needs.release.outputs.version }}
-          --output publish
-
-      - name: Download SBOM
-        uses: actions/download-artifact@v4
-        with:
-          name: sbom
-          path: publish
-
-      - name: Zip release package
-        shell: pwsh
-        run: |
-          $requiredAssets = @(
-            'publish/assets/bootloaders/manifest.sha256',
-            'publish/assets/bootloaders/syslinux/efi64/bootx64.efi',
-            'publish/assets/bootloaders/syslinux/efi64/ldlinux.e64',
-            'publish/assets/bootloaders/syslinux/syslinux64.exe',
-            'publish/assets/bootloaders/syslinux/mbr.bin'
-          )
-          foreach ($asset in $requiredAssets) {
-            if (-not (Test-Path $asset)) { throw "Required release asset is missing: $asset" }
-          }
-          if (-not (Test-Path 'publish/BootUSBit.exe')) { throw 'Single-file executable is missing from publish output.' }
-          if (Get-ChildItem publish -Recurse -File -Include *.dll,*.pdb) { throw 'Release publish contains unexpected DLL/PDB files.' }
-          Compress-Archive -Path publish/* -DestinationPath BootUSBit-${{ needs.release.outputs.version }}-win-x64.zip
-
-      - name: Attach Windows package to GitHub release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.release.outputs.tag }}
-          files: BootUSBit-${{ needs.release.outputs.version }}-win-x64.zip
+    uses: ./.github/workflows/dotnet-release.yml
+    with:
+      solution: BootUSBit.sln
+      test-project: tests/BootUSBit.Tests/BootUSBit.Tests.csproj
+      project: src/BootUSBit.Wpf/BootUSBit.Wpf.csproj
+      runtime: win-x64
+      package-name: BootUSBit
+      required-files: |
+        assets/bootloaders/manifest.sha256
+        assets/bootloaders/syslinux/efi64/bootx64.efi
+        assets/bootloaders/syslinux/efi64/ldlinux.e64
+        assets/bootloaders/syslinux/syslinux64.exe
+        assets/bootloaders/syslinux/mbr.bin
+        BootUSBit.exe
+      reject-debug-files: true
